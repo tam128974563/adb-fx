@@ -1,6 +1,7 @@
 import { useEffect, useCallback, useState, useRef } from 'react';
 import { useDevices } from './hooks/useDevices';
 import { useFileBrowser } from './hooks/useFileBrowser';
+import { useTransferRecovery } from './hooks/useTransferRecovery';
 import { DeviceSelector } from './components/DeviceSelector';
 import { WirelessConnect } from './components/WirelessConnect';
 import { Toolbar } from './components/Toolbar';
@@ -11,7 +12,7 @@ import { TransferQueue, TransferItem } from './components/TransferQueue';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { fileApi, deviceApi, localApi } from './services/api';
 import { formatBytes } from './utils/formatBytes';
-import type { FileEntry, DeviceStorageInfo } from './types';
+import type { FileEntry, DeviceStorageInfo, InterruptedTransfer } from './types';
 import styles from './App.module.css';
 
 function App() {
@@ -130,19 +131,38 @@ function App() {
     item: TransferItem,
     execute: (itemId: string, transferId: string) => Promise<void>,
   ) => {
-    // Add item to UI immediately as 'queued'
-    setTransfers((prev) => [...prev, item]);
-
     // Chain onto serial queue
-    queueTail.current = queueTail.current.then(async () => {
-      // Mark as active
-      const cancelFn = item.onCancel;
-      setTransfers((prev) =>
-        prev.map((t) => (t.id === item.id ? { ...t, status: 'active' as const, onCancel: cancelFn } : t))
-      );
+    const schedule = () => {
+      queueTail.current = queueTail.current.then(async () => {
+        // Mark as active
+        const cancelFn = item.onCancel;
+        setTransfers((prev) =>
+          prev.map((t) => (t.id === item.id ? { ...t, status: 'active' as const, onCancel: cancelFn } : t))
+        );
 
-      await execute(item.id, item.transferId);
-    });
+        await execute(item.id, item.transferId);
+      });
+    };
+
+    // Retry re-runs the same operation; the backend continues single files
+    // from their .adbfx-part file instead of starting over.
+    const retry = () => {
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === item.id
+            ? {
+                ...t, status: 'queued' as const, progress: 0, speedBps: 0, error: undefined,
+                attempt: undefined, resumedFrom: undefined, bytesTransferred: undefined,
+              }
+            : t
+        )
+      );
+      schedule();
+    };
+
+    // Add item to UI immediately as 'queued'
+    setTransfers((prev) => [...prev, { ...item, onRetry: retry }]);
+    schedule();
   }, []);
 
   // Shared transfer helpers
@@ -170,6 +190,7 @@ function App() {
                     totalSize: info.totalSize,
                     attempt: info.attempt,
                     maxAttempts: info.maxAttempts,
+                    resumedFrom: info.resumedFrom || undefined,
                   }
                 : t
             )
@@ -182,6 +203,56 @@ function App() {
     }, 500);
     return () => clearInterval(interval);
   }, []);
+
+  // Resume a transfer that was interrupted before this page loaded (e.g. the
+  // backend or PC restarted). Starting the same push/pull again makes the
+  // backend continue from the partial file it kept.
+  const resumeInterrupted = useCallback((deviceId: string, it: InterruptedTransfer) => {
+    const itemId = `${it.direction}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const transferId = `t-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const item: TransferItem = {
+      id: itemId,
+      transferId,
+      fileName: it.name,
+      direction: it.direction,
+      status: 'queued',
+      progress: 0,
+      speedBps: 0,
+      onCancel: () => cancelTransfer(deviceId, transferId, itemId),
+    };
+    enqueueTransfer(item, async (iid, tid) => {
+      const stopPolling = startProgressPoll(deviceId, tid, iid);
+      try {
+        if (it.direction === 'push') {
+          await fileApi.pushLocal(deviceId, it.local_path, it.remote_path, tid);
+        } else {
+          const cut = Math.max(it.local_path.lastIndexOf('\\'), it.local_path.lastIndexOf('/'));
+          await fileApi.pullToLocal(deviceId, it.remote_path, it.local_path.slice(0, cut), tid);
+        }
+        stopPolling();
+        setSpeedHistory((prev) => [...prev, { time: Date.now(), speed: 0 }]);
+        updateTransfer(iid, { status: 'completed', progress: 100, speedBps: 0, onCancel: undefined });
+      } catch (err) {
+        stopPolling();
+        const msg = err instanceof Error ? err.message : 'Unknown error';
+        const cancelled = msg.toLowerCase().includes('cancel');
+        updateTransfer(iid, {
+          status: cancelled ? 'cancelled' : 'failed',
+          error: cancelled ? undefined : msg,
+          onCancel: undefined,
+        });
+      }
+      refresh();
+    });
+  }, [cancelTransfer, enqueueTransfer, startProgressPoll, updateTransfer, refresh]);
+
+  useTransferRecovery({
+    deviceId: selectedDevice?.id ?? null,
+    setTransfers,
+    cancelTransfer,
+    resume: resumeInterrupted,
+    onFinished: refresh,
+  });
 
   const handleUpload = useCallback(async () => {
     if (!selectedDevice) return;

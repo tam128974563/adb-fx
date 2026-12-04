@@ -1,6 +1,7 @@
 """
 File operations routes.
 """
+import asyncio
 import os
 from fastapi import APIRouter, HTTPException, Query
 from typing import Optional
@@ -121,7 +122,48 @@ async def get_progress(
         "current_file": info.get("current_file"),
         "attempt": info.get("attempt"),
         "max_attempts": info.get("max_attempts"),
+        "resumed_from": info.get("resumed_from"),
     }
+
+
+@router.get("/transfers")
+async def list_transfers(device_id: str):
+    """
+    Transfers for this device, so a refreshed page can show them again:
+      - `transfers`: run by this backend since it started (active ones include live progress)
+      - `interrupted`: single-file transfers that stopped before finishing and can be resumed
+        (their partial `.adbfx-part` file is kept), including ones from before a restart
+    """
+    interrupted = adb.list_interrupted(device_id)
+    for t in interrupted:
+        if t.get("direction") == "push" and t.get("bytes_done") is None:
+            t["bytes_done"] = await asyncio.to_thread(
+                adb._get_remote_file_size_sync, device_id, t["remote_path"] + adb.PART_SUFFIX
+            )
+    # A ticket whose part file is gone has nothing to resume
+    interrupted = [t for t in interrupted if t.get("bytes_done")]
+    for t in interrupted:
+        t.pop("fingerprint", None)
+    return {"transfers": adb.list_transfers(device_id), "interrupted": interrupted}
+
+
+@router.post("/transfers/discard")
+async def discard_interrupted(
+    device_id: str,
+    ticket: str = Query(..., description="Ticket id from /transfers 'interrupted'"),
+):
+    """Forget an interrupted transfer and delete its partial file."""
+    match = next((t for t in adb.list_interrupted(device_id) if t["ticket"] == ticket), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail="Interrupted transfer not found")
+    if match.get("direction") == "push":
+        part = adb._shell_escape(match["remote_path"] + adb.PART_SUFFIX)
+        try:
+            await adb._run_command("shell", f"rm -f '{part}'", device_id=device_id, timeout=10)
+        except ADBError:
+            pass
+    adb.discard_interrupted(ticket)
+    return {"success": True}
 
 
 @router.post("/cancel")

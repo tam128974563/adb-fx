@@ -90,3 +90,38 @@ export interface LocalListResponse {
   parent: string | null;
   entries: LocalEntry[];
 }
+
+/** A transfer the backend ran (or is running) since it started — see GET .../files/transfers */
+export interface ServerTransfer {
+  transfer_id: string;
+  device_id: string;
+  direction: 'push' | 'pull';
+  name: string;
+  local_path: string | null;
+  remote_path: string | null;
+  status: 'active' | 'completed' | 'failed' | 'cancelled';
+  error: string | null;
+  resumed_from?: number;
+  progress?: number;
+  speed_bps?: number;
+  bytes_transferred?: number;
+  total_size?: number | null;
+  current_file?: string | null;
+  files_completed?: number | null;
+  files_total?: number | null;
+  attempt?: number;
+  max_attempts?: number;
+}
+
+/** A single-file transfer that stopped early; its partial file is kept so it can resume */
+export interface InterruptedTransfer {
+  ticket: string;
+  device_id: string;
+  direction: 'push' | 'pull';
+  name: string;
+  local_path: string;
+  remote_path: string;
+  total_size: number;
+  bytes_done: number;
+  updated_at: number;
+}
