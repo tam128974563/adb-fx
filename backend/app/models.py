@@ -30,6 +30,13 @@ class Device(BaseModel):
     product: Optional[str] = Field(None, description="Product name")
     transport_id: Optional[str] = Field(None, description="Transport ID")
     usb: Optional[str] = Field(None, description="USB bus path reported by 'adb devices -l' (e.g. 1-4)")
+    connection: Optional[str] = Field(None, description="'usb' or 'wifi'")
+    usb_speed: Optional[str] = Field(
+        None, description="Negotiated USB speed reported by the phone, e.g. 'high-speed' (USB 2.0)"
+    )
+    usb_max_speed: Optional[str] = Field(
+        None, description="Fastest USB speed the phone supports, e.g. 'super-speed-plus'"
+    )
 
 
 class FileEntry(BaseModel):

@@ -13,6 +13,11 @@ export interface Device {
   product: string | null;
   transport_id: string | null;
   usb?: string | null;
+  connection?: 'usb' | 'wifi' | null;
+  /** Negotiated USB speed reported by the phone, e.g. 'high-speed' (USB 2.0) */
+  usb_speed?: string | null;
+  /** Fastest USB speed the phone supports, e.g. 'super-speed-plus' */
+  usb_max_speed?: string | null;
 }
 
 export interface FileEntry {

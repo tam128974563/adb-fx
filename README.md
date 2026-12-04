@@ -30,16 +30,19 @@ The only prerequisites are:
 ## Features
 
 - **Device sidebar**: Auto-discovers connected USB devices (polls every few seconds)
+- **USB link speed**: Each USB device shows its negotiated speed (e.g. `USB 2.0 · 480 Mbps`), highlighted in amber when the phone supports a faster link than it got — a hint to switch to a USB 3 data cable/port
 - **File browser**: Navigate device filesystem, path bar with manual entry, back/up/home buttons
 - **Virtualized file list**: Uses `react-window` to render only visible rows — handles directories with 20,000+ files without freezing or excessive memory usage
 - **Sortable columns**: Click column headers (Name, Size, Modified, Type) to sort; directories always sorted first. Type column shows file extension (e.g. PNG, TXT) for quick filtering
 - **Multi-select**: Click to select, Shift+click range select, Ctrl/Cmd+click toggle, header checkbox for select-all/deselect-all
 - **Upload files**: Native OS file picker (multi-select) → backend pushes directly to device
 - **Upload folder**: Native OS folder picker → backend pushes entire folder to device
+- **Upload folder (skip unchanged)**: Same, but uses `adb push --sync` so only new or changed files (by timestamp) are copied
 - **Download**: Select device files → native OS folder picker (with Quick Access/pinned folders) → backend pulls directly to that folder
 - **New folder**, **Delete** (with confirmation), **Rename**
 - **Paginated file listing**: Backend returns files in 1,000-entry pages to keep individual HTTP responses small; frontend auto-fetches all pages
 - **Cancellable transfers**: Push/pull operations can be cancelled mid-transfer via a stop button in the transfer queue
+- **Reliable large transfers**: Automatic retry (3 attempts) with resume from where the transfer stopped, size verification of every file, pre-checks for free space and FAT32's 4 GB limit, and plain-language error hints (see *Transfer Reliability* below)
 - **Transfer queue panel**: A persistent, collapsible panel pinned to the bottom of the viewport (like a browser download manager). Active transfers show real-time progress bars, transfer speed (KB/s or MB/s), and cancel buttons; completed/failed/cancelled transfers remain visible until explicitly dismissed or cleared.
 - **Serial transfer queue**: Transfers are processed one at a time. If additional files or folders are added while a transfer is in progress, they are queued (shown as "Queued" in the transfer panel) and executed sequentially — never in parallel. This prevents ADB contention and ensures predictable behaviour.
 - **Transfer progress bar**: Real-time progress tracked by monitoring destination file size growth during transfers (ADB suppresses progress output in non-TTY pipes). Polled every 500ms for pulls, 1s for pushes. Progress endpoint also returns transfer speed (bytes/sec), not just percentage
@@ -70,11 +73,33 @@ ADB **suppresses progress output** when stdout/stderr are pipes (only writes pro
 
 **Workaround**: Progress is tracked by monitoring destination file size growth:
 - **Pull** (device → local): A daemon thread polls `os.path.getsize(local_path)` every **500ms** against the remote file size (obtained upfront via `adb shell stat`)
-- **Push** (local → device): A daemon thread polls `adb shell stat -c %s '<remote_path>'` every **1s** (longer interval due to ADB shell round-trip cost) against `os.path.getsize(local_path)`
+- **Push** (local → device): A daemon thread polls `adb shell stat -c %s '<remote_path>'` every **2s** (longer interval due to ADB shell round-trip cost, and it shares the USB link with the transfer) against `os.path.getsize(local_path)`
 
 Progress is capped at 99% until the ADB process actually exits successfully.
 
 **Transfer speed** is calculated in the same monitor thread using an exponential moving average (EMA, α=0.3) of byte-count deltas between poll intervals. This smooths out jitter from filesystem caching and ADB shell round-trip variance. The speed (bytes/sec) is returned alongside progress in the `/progress` endpoint and displayed in the transfer queue UI as KB/s or MB/s.
+
+### Transfer Reliability
+
+Measured on a USB 2.0 link (300 MB file): `adb pull` ≈ 40 MB/s and `adb push` ≈ 32 MB/s, while streaming through `adb exec-out` / `exec-in` ≈ 28–29 MB/s. So the sync protocol stays the primary path and streaming is only used to resume:
+
+1. **Attempt 1** — plain `adb pull -Z` / `adb push -Z` (`-Z` disables ADB's on-the-fly compression, which costs CPU and gains nothing on photos/videos/archives).
+2. **On failure** — wait 2s, `adb wait-for-device` (up to 30s, so a briefly re-enumerated cable can come back), then retry in *streamed* mode into a `.adbfx-part` file:
+   - Pull: `adb exec-out "tail -c +N 'file'"` appended to `local.adbfx-part`, resuming at the part's current size.
+   - Push: `adb exec-in "cat >> 'remote.adbfx-part'"`, fed in **32 MB chunks**, each confirmed with `stat` before the next. (`exec-in` hands stdin to the ADB server immediately, so feeding a whole large file at once would buffer it in the server's RAM.)
+   - Folder pushes are retried with `adb push --sync`, which skips files that already arrived completely; folder pulls are retried whole.
+3. **Attempt 3** — same as 2, continuing from the part file. After success the part file is renamed into place.
+4. **Verification** — every single-file transfer is checked by comparing the final size with the source.
+
+The transfer queue shows "retrying (attempt N of 3)" while this happens. Cancelling (or final failure) removes the `.adbfx-part` files; parts are never resumed across separate requests, to avoid splicing onto a stale file.
+
+**Pre-checks** (fail fast with a clear message): free space on the destination (local drive via `shutil.disk_usage`, device via `df -k`), and FAT/FAT32 local drives (detected with `GetVolumeInformationW`) receiving a file over 4 GB.
+
+**Keep awake**: if the phone's "Stay awake while charging" setting is off, it is switched on (`svc power stayon true`) for the duration of transfers and restored afterwards (ref-counted per device).
+
+### USB Speed Detection
+
+ADB on Windows does not report the USB link speed, so the backend reads it from the phone's USB device controller: `/sys/class/udc/*/current_speed` and `maximum_speed` (readable without root). Values map to `low-speed` = USB 1.0, `full-speed` = USB 1.1, `high-speed` = USB 2.0 (480 Mbps), `super-speed` = USB 3.2 Gen 1 (5 Gbps), `super-speed-plus` = USB 3.2 Gen 2 (10 Gbps). The result is cached per `transport_id`, which changes whenever the device reconnects (e.g. after a cable swap).
 
 **Path quoting**: Remote paths passed to `adb shell stat` must be wrapped in single quotes with internal single quotes escaped (`'` → `'\''`), since `adb shell` concatenates all args into a single shell command string. Without this, paths containing spaces or parentheses (e.g. `F1 (2025)`) cause `stat` to fail silently.
 

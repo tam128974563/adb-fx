@@ -51,6 +51,7 @@ async def push_local(
     local_path: str = Query(..., description="Local file or directory path"),
     remote_path: str = Query(..., description="Destination path on device"),
     transfer_id: Optional[str] = Query(None, description="Transfer ID for cancellation"),
+    sync: bool = Query(False, description="Skip files whose timestamp matches the device copy (adb push --sync)"),
 ):
     """Push a local file or directory directly to the device (no HTTP transfer)."""
     try:
@@ -66,7 +67,7 @@ async def push_local(
             if is_dir:
                 remote_path = f"{remote_path.rstrip('/')}/{os.path.basename(local_path)}"
 
-        await adb.push_file(device_id, local_path, remote_path, transfer_id=transfer_id)
+        await adb.push_file(device_id, local_path, remote_path, transfer_id=transfer_id, sync=sync)
         return OperationResult(
             success=True,
             message="Pushed successfully",
@@ -118,6 +119,8 @@ async def get_progress(
         "files_completed": info.get("files_completed"),
         "files_total": info.get("files_total"),
         "current_file": info.get("current_file"),
+        "attempt": info.get("attempt"),
+        "max_attempts": info.get("max_attempts"),
     }
 
 

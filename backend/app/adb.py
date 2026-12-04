@@ -46,6 +46,12 @@ class ADBWrapper:
         self._cancelled_transfers: set = set()
         self._transfer_progress: Dict[str, dict] = {}  # {progress, bytes_transferred, speed_bps, total_size}
         self._transfers_lock = threading.Lock()
+        # Keep-screen-on bookkeeping during transfers (per device, ref-counted)
+        self._awake_refs: Dict[str, int] = {}
+        self._awake_prev: Dict[str, str] = {}
+        self._awake_lock = asyncio.Lock()
+        # USB link speed cache, keyed by (serial, transport_id)
+        self._usb_speed_cache: Dict[Tuple[str, Optional[str]], Tuple[Optional[str], Optional[str]]] = {}
     
     @staticmethod
     def _shell_escape(path: str) -> str:
@@ -406,11 +412,11 @@ class ADBWrapper:
                             ema_speed = alpha * instant_speed + (1 - alpha) * ema_speed
                         prev_bytes = current
                         prev_time = now
-                        if transfer_id not in self._transfer_progress:
-                            # Transfer finished while we were polling — don't
-                            # re-create its entry (that would keep this thread alive).
-                            break
+                        prev_info = self._transfer_progress.get(transfer_id)
+                        if prev_info is None:
+                            break  # transfer finished/cancelled while we were polling
                         self._transfer_progress[transfer_id] = {
+                            **prev_info,
                             "progress": pct,
                             "bytes_transferred": current,
                             "speed_bps": max(0, int(ema_speed)),
@@ -532,9 +538,57 @@ class ADBWrapper:
                 product=props.get("product"),
                 transport_id=props.get("transport_id"),
                 usb=props.get("usb"),
+                connection="wifi" if self._is_wireless_id(device_id) else "usb",
             ))
-        
+
+        # USB link speed: read once per connection (cached by transport_id,
+        # which changes whenever the device reconnects, e.g. after a cable swap).
+        usb_ready = [d for d in devices if d.connection == "usb" and d.state == DeviceState.DEVICE]
+        speeds = await asyncio.gather(*(self._get_usb_speed(d.id, d.transport_id) for d in usb_ready))
+        for d, (cur, mx) in zip(usb_ready, speeds):
+            d.usb_speed, d.usb_max_speed = cur, mx
+
         return devices
+
+    @staticmethod
+    def _is_wireless_id(device_id: str) -> bool:
+        return bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", device_id)) or "_adb-tls-connect" in device_id
+
+    async def _get_usb_speed(
+        self, device_id: str, transport_id: Optional[str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Read the negotiated and maximum USB speed from the phone's USB device
+        controller (/sys/class/udc/*/current_speed, maximum_speed). ADB itself
+        doesn't report link speed on Windows. Returns (current, maximum), e.g.
+        ('high-speed', 'super-speed-plus'); None where unavailable.
+        """
+        key = (device_id, transport_id)
+        if key in self._usb_speed_cache:
+            return self._usb_speed_cache[key]
+        result: Tuple[Optional[str], Optional[str]] = (None, None)
+        try:
+            out, _, code = await self._run_command(
+                "shell",
+                "for d in /sys/class/udc/*; do "
+                "c=$(cat $d/current_speed 2>/dev/null); m=$(cat $d/maximum_speed 2>/dev/null); "
+                "echo \"$c|$m\"; done",
+                device_id=device_id, timeout=5,
+            )
+            if code == 0:
+                for line in out.splitlines():
+                    cur, _, mx = line.strip().partition("|")
+                    cur = cur.strip().lower() or None
+                    mx = mx.strip().lower() or None
+                    if cur and cur != "unknown":
+                        result = (cur, mx if mx != "unknown" else None)
+                        break
+                    if mx and mx != "unknown" and result[1] is None:
+                        result = (None, mx)
+        except ADBError:
+            pass
+        self._usb_speed_cache[key] = result
+        return result
     
     async def list_files(
         self, 
@@ -697,145 +751,573 @@ class ADBWrapper:
             link_target=link_target
         )
     
+    # ------------------------------------------------------------------
+    # Transfers (push / pull) with retry, resume and verification
+    # ------------------------------------------------------------------
+    #
+    # Attempt 1 always uses plain `adb pull` / `adb push` (the sync protocol
+    # is the fastest path). If that fails, later attempts for single files
+    # switch to a *streamed* mode that writes to a ".adbfx-part" file and
+    # can resume from wherever the previous streamed attempt stopped:
+    #   pull: adb exec-out "tail -c +N file"  >> local.part
+    #   push: adb exec-in  "cat >> remote.part" (fed in STREAM_CHUNK pieces)
+    # Folder pushes are retried with `--sync`, which skips files that were
+    # already copied completely. Every single-file transfer is verified by
+    # comparing sizes at the end.
+
+    MAX_ATTEMPTS = 3
+    RETRY_DELAY = 2.0
+    PART_SUFFIX = ".adbfx-part"
+    # exec-in hands stdin to the ADB server immediately, which would buffer
+    # the whole file in RAM, so resumed pushes are fed in bounded chunks.
+    STREAM_CHUNK = 32 * 1024 * 1024
+    FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
+
+    def _is_cancelled(self, transfer_id: Optional[str]) -> bool:
+        if not transfer_id:
+            return False
+        with self._transfers_lock:
+            return transfer_id in self._cancelled_transfers
+
+    def _register_proc(self, transfer_id: Optional[str], proc: Optional[subprocess.Popen]) -> None:
+        if not transfer_id:
+            return
+        with self._transfers_lock:
+            if proc is None:
+                self._active_transfers.pop(transfer_id, None)
+            else:
+                self._active_transfers[transfer_id] = proc
+
+    def _set_attempt(self, transfer_id: Optional[str], attempt: int) -> None:
+        """Expose the current attempt number through the progress endpoint."""
+        if transfer_id and transfer_id in self._transfer_progress:
+            info = dict(self._transfer_progress[transfer_id])
+            info["attempt"] = attempt
+            info["max_attempts"] = self.MAX_ATTEMPTS
+            self._transfer_progress[transfer_id] = info
+
+    def _probe_remote_sync(self, device_id: str, remote_path: str) -> Tuple[Optional[str], Optional[int]]:
+        """Return (kind, size) for a remote path; kind is 'file', 'dir' or None.
+
+        For directories, size is the recursive total from `du -sb`.
+        """
+        escaped = self._shell_escape(remote_path)
+        try:
+            result = subprocess.run(
+                [self.adb_path, "-s", device_id, "shell", f"stat -L -c '%F|%s' '{escaped}'"],
+                capture_output=True, timeout=10,
+            )
+            out = result.stdout.decode("utf-8", errors="replace").strip()
+            if result.returncode != 0 or "|" not in out:
+                return None, None
+            kind_str, size_str = out.rsplit("|", 1)
+            if kind_str == "directory":
+                return "dir", self._get_remote_dir_size_sync(device_id, remote_path)
+            return "file", int(size_str) if size_str.isdigit() else None
+        except Exception as e:
+            logger.debug("PROBE exception for %s: %s", remote_path, e)
+            return None, None
+
+    def _get_remote_free_bytes_sync(self, device_id: str, remote_dir: str) -> Optional[int]:
+        """Free bytes on the device filesystem holding remote_dir (via df -k)."""
+        escaped = self._shell_escape(remote_dir)
+        try:
+            result = subprocess.run(
+                [self.adb_path, "-s", device_id, "shell", f"df -k '{escaped}' | tail -1"],
+                capture_output=True, timeout=10,
+            )
+            parts = result.stdout.decode("utf-8", errors="replace").split()
+            if result.returncode == 0 and len(parts) >= 6 and parts[-3].isdigit():
+                return int(parts[-3]) * 1024
+        except Exception as e:
+            logger.debug("DF exception: %s", e)
+        return None
+
+    def _remote_has_file_over_sync(self, device_id: str, remote_dir: str, limit: int) -> Optional[str]:
+        """Return the first file under remote_dir larger than `limit` bytes, if any."""
+        escaped = self._shell_escape(remote_dir)
+        kib = limit // 1024
+        try:
+            result = subprocess.run(
+                [self.adb_path, "-s", device_id, "shell",
+                 f"find '{escaped}' -type f -size +{kib}k 2>/dev/null | head -1"],
+                capture_output=True, timeout=30,
+            )
+            found = result.stdout.decode("utf-8", errors="replace").strip()
+            return found or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _local_fs_type(path: str) -> Optional[str]:
+        """File system name (e.g. 'NTFS', 'FAT32', 'exFAT') of a local path. Windows only."""
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            vol = ctypes.create_unicode_buffer(261)
+            if not k32.GetVolumePathNameW(wintypes.LPCWSTR(os.path.abspath(path)), vol, 261):
+                return None
+            fs = ctypes.create_unicode_buffer(261)
+            ok = k32.GetVolumeInformationW(
+                wintypes.LPCWSTR(vol.value), None, 0, None, None, None, fs, 261
+            )
+            return fs.value if ok else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fmt_bytes(n: int) -> str:
+        size = float(n)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if size < 1024 or unit == "TB":
+                return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+            size /= 1024
+        return f"{n} B"
+
+    def _check_pull_target(
+        self, device_id: str, remote_path: str, local_dir: str,
+        kind: Optional[str], size: Optional[int],
+    ) -> None:
+        """Fail fast if the local drive is full or can't hold the file (FAT32)."""
+        if size:
+            try:
+                free = shutil.disk_usage(local_dir).free
+                if free < size:
+                    raise ADBError(
+                        f"Not enough space on the destination drive: need {self._fmt_bytes(size)}, "
+                        f"only {self._fmt_bytes(free)} free."
+                    )
+            except OSError:
+                pass
+        fs = (self._local_fs_type(local_dir) or "").upper()
+        if fs.startswith("FAT"):  # FAT, FAT32 (not exFAT)
+            too_big: Optional[str] = None
+            if kind == "file" and size and size > self.FAT32_MAX_FILE:
+                too_big = remote_path
+            elif kind == "dir":
+                too_big = self._remote_has_file_over_sync(device_id, remote_path, self.FAT32_MAX_FILE)
+            if too_big:
+                raise ADBError(
+                    f"The destination drive is {fs}, which cannot store files larger than 4 GB "
+                    f"('{os.path.basename(too_big)}'). Choose a drive formatted as NTFS or exFAT."
+                )
+
+    def _check_push_target(self, device_id: str, remote_dir: str, size: int) -> None:
+        """Fail fast if the device doesn't have enough free space."""
+        free = self._get_remote_free_bytes_sync(device_id, remote_dir)
+        if free is not None and size > free:
+            raise ADBError(
+                f"Not enough space on the device: need {self._fmt_bytes(size)}, "
+                f"only {self._fmt_bytes(free)} free."
+            )
+
+    @staticmethod
+    def _explain_error(err: str) -> str:
+        """Add a plain-language hint to common ADB transfer errors."""
+        e = err.lower()
+        if "file too large" in e or "efbig" in e:
+            return " — the destination file system can't hold files this large (FAT32 is limited to 4 GB)."
+        if "no space left" in e:
+            return " — the destination is out of storage space."
+        if any(s in e for s in (
+            "connection reset", "protocol fault", "device offline", "not found",
+            "no devices", "failed to read", "closed", "transport", "disconnected",
+            "broken pipe", "stalled",
+        )):
+            return " — the connection to the device dropped. Try a different USB cable or port (avoid hubs)."
+        return ""
+
+    async def _wait_for_device(self, device_id: str, timeout: int = 30) -> None:
+        """Before a retry, give a briefly disconnected device time to come back."""
+        try:
+            await self._run_command("wait-for-device", device_id=device_id, timeout=timeout)
+        except ADBError:
+            pass
+
+    # --- keep the screen on while plugged in during transfers ---
+
+    async def _acquire_awake(self, device_id: str) -> None:
+        async with self._awake_lock:
+            count = self._awake_refs.get(device_id, 0)
+            self._awake_refs[device_id] = count + 1
+            if count:
+                return
+            try:
+                out, _, code = await self._run_command(
+                    "shell", "settings get global stay_on_while_plugged_in",
+                    device_id=device_id, timeout=5,
+                )
+                prev = out.strip()
+                if code == 0 and prev.isdigit():
+                    self._awake_prev[device_id] = prev
+                    if prev == "0":
+                        await self._run_command("shell", "svc power stayon true", device_id=device_id, timeout=5)
+            except ADBError:
+                pass
+
+    async def _release_awake(self, device_id: str) -> None:
+        async with self._awake_lock:
+            count = self._awake_refs.get(device_id, 0) - 1
+            if count > 0:
+                self._awake_refs[device_id] = count
+                return
+            self._awake_refs.pop(device_id, None)
+            prev = self._awake_prev.pop(device_id, None)
+            if prev == "0":
+                try:
+                    await self._run_command(
+                        "shell", "settings put global stay_on_while_plugged_in 0",
+                        device_id=device_id, timeout=5,
+                    )
+                except ADBError:
+                    pass
+
+    # --- streamed (resumable) single-file transfers ---
+
+    def _stream_pull_sync(
+        self, device_id: str, remote_path: str, part_path: str,
+        total: int, transfer_id: Optional[str],
+    ) -> Tuple[bool, str]:
+        """Append the rest of remote_path to part_path, starting at its current size."""
+        offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        if offset > total:
+            os.remove(part_path)
+            offset = 0
+        if offset == total:
+            return True, ""
+        logger.info("RESUME PULL %s from byte %d of %d", remote_path, offset, total)
+        escaped = self._shell_escape(remote_path)
+        cmd = [self.adb_path, "-s", device_id, "exec-out", f"tail -c +{offset + 1} '{escaped}'"]
+        with open(part_path, "ab") as f:
+            proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.PIPE)
+            self._register_proc(transfer_id, proc)
+            try:
+                _, err = proc.communicate()
+            finally:
+                self._register_proc(transfer_id, None)
+        got = os.path.getsize(part_path)
+        if got == total:
+            return True, ""
+        msg = err.decode("utf-8", errors="replace").strip()
+        return False, msg or f"stream stopped at {got} of {total} bytes (connection closed)"
+
+    def _wait_remote_size_sync(
+        self, device_id: str, remote_path: str, target: int, transfer_id: Optional[str],
+        stall_timeout: float = 20.0,
+    ) -> Optional[int]:
+        """Poll a remote file until it reaches `target` bytes or stops growing."""
+        last = -1
+        last_change = time.monotonic()
+        while True:
+            if self._is_cancelled(transfer_id):
+                return None
+            size = self._get_remote_file_size_sync(device_id, remote_path) or 0
+            if size >= target:
+                return size
+            if size != last:
+                last, last_change = size, time.monotonic()
+            elif time.monotonic() - last_change > stall_timeout:
+                return size
+            time.sleep(0.25)
+
+    def _stream_push_sync(
+        self, device_id: str, local_path: str, part_remote: str,
+        total: int, transfer_id: Optional[str],
+    ) -> Tuple[bool, str]:
+        """Append the rest of local_path to part_remote on the device, in chunks."""
+        escaped = self._shell_escape(part_remote)
+        # Let any data still in flight from a killed attempt land first.
+        offset = self._wait_remote_size_sync(device_id, part_remote, total + 1, transfer_id, stall_timeout=1.5) or 0
+        if offset > total:
+            subprocess.run([self.adb_path, "-s", device_id, "shell", f"rm -f '{escaped}'"],
+                           capture_output=True, timeout=10)
+            offset = 0
+        logger.info("RESUME PUSH %s from byte %d of %d", part_remote, offset, total)
+        with open(local_path, "rb") as f:
+            while offset < total:
+                if self._is_cancelled(transfer_id):
+                    return False, "Transfer cancelled"
+                n = min(self.STREAM_CHUNK, total - offset)
+                f.seek(offset)
+                proc = subprocess.Popen(
+                    [self.adb_path, "-s", device_id, "exec-in", f"cat >> '{escaped}'"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                self._register_proc(transfer_id, proc)
+                try:
+                    remaining = n
+                    try:
+                        while remaining:
+                            buf = f.read(min(1024 * 1024, remaining))
+                            if not buf:
+                                break
+                            proc.stdin.write(buf)
+                            remaining -= len(buf)
+                        proc.stdin.close()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    _, err = proc.communicate()
+                finally:
+                    self._register_proc(transfer_id, None)
+                if self._is_cancelled(transfer_id):
+                    return False, "Transfer cancelled"
+                if proc.returncode != 0:
+                    return False, err.decode("utf-8", errors="replace").strip() or "exec-in failed"
+                got = self._wait_remote_size_sync(device_id, part_remote, offset + n, transfer_id)
+                if got != offset + n:
+                    return False, f"device stopped receiving at {got} of {offset + n} bytes (stalled)"
+                offset += n
+        return True, ""
+
+    # --- public transfer API ---
+
     async def pull_file(
-        self, 
-        device_id: str, 
-        remote_path: str, 
+        self,
+        device_id: str,
+        remote_path: str,
         local_path: str,
         transfer_id: Optional[str] = None,
+        show_progress: bool = True,
     ) -> bool:
         """
-        Download a file from the device.
-        
-        Args:
-            device_id: Target device ID
-            remote_path: Path on device
-            local_path: Local destination path
-            transfer_id: Optional ID for cancellation
-            
-        Returns:
-            True if successful
-        """
-        # Ensure local directory exists
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        Download a file or folder from the device, with retry/resume and size check.
 
-        # Start file-size progress monitor for pulls
-        if transfer_id:
+        Raises ADBError on failure (message includes a plain-language hint).
+        """
+        local_dir = os.path.dirname(local_path) or "."
+        os.makedirs(local_dir, exist_ok=True)
+
+        kind, remote_size = await asyncio.to_thread(self._probe_remote_sync, device_id, remote_path)
+        if kind is None:
+            raise ADBError(f"Remote path not found: {remote_path}")
+        is_dir = kind == "dir"
+        self._check_pull_target(device_id, remote_path, local_dir, kind, remote_size)
+        logger.debug("PULL [%s]: kind=%s size=%s dest=%s", transfer_id, kind, remote_size, local_path)
+
+        part_path = local_path + self.PART_SUFFIX
+        if not is_dir and os.path.exists(part_path):
+            os.remove(part_path)  # never resume onto a stale part from an older session
+
+        if transfer_id and show_progress:
             self._transfer_progress[transfer_id] = {
                 "progress": 0, "bytes_transferred": 0, "speed_bps": 0, "total_size": 0,
                 "current_file": os.path.basename(remote_path.rstrip("/")) or remote_path,
             }
-            # Determine remote size and whether it's a directory.
-            # stat -c %s returns inode size for dirs (e.g. 4096), file size for files.
-            # du -sb returns recursive total for dirs, same as stat for files.
-            # Compare them to detect directories reliably.
-            stat_size = self._get_remote_file_size_sync(device_id, remote_path)
-            du_size = self._get_remote_dir_size_sync(device_id, remote_path)
-            is_remote_dir = False
-            if du_size is not None and stat_size is not None and du_size > stat_size:
-                remote_size = du_size
-                is_remote_dir = True
-            elif du_size is not None and stat_size is None:
-                remote_size = du_size
-                is_remote_dir = True
-            else:
-                remote_size = stat_size or du_size
-            logger.debug("PULL [%s]: stat=%s, du=%s, is_dir=%s, dest=%s", transfer_id, stat_size, du_size, is_remote_dir, local_path)
             if remote_size and remote_size > 0:
-                if is_remote_dir:
+                if is_dir:
                     # Total bytes so far + the most recently written file,
                     # which is the one adb is copying right now.
                     size_fn = lambda: self._scan_local_tree(local_path)
                 else:
-                    # Use open+seek instead of os.path.getsize — on Windows,
-                    # os.stat may return cached/stale size while adb is writing.
                     def size_fn():
-                        try:
-                            with open(local_path, 'rb') as f:
-                                f.seek(0, 2)
-                                return f.tell()
-                        except OSError:
-                            return 0
+                        # Streamed retries write to the .part file; prefer it when present.
+                        # open+seek instead of os.path.getsize: on Windows os.stat may
+                        # return a stale size while adb is still writing.
+                        for p in (part_path, local_path):
+                            try:
+                                with open(p, "rb") as fh:
+                                    fh.seek(0, 2)
+                                    return fh.tell()
+                            except OSError:
+                                continue
+                        return 0
                 self._start_progress_monitor(transfer_id, remote_size, size_fn)
 
+        await self._acquire_awake(device_id)
+        last_err = ""
         try:
-            stdout, stderr, code = await self._run_cancellable(
-                "pull", remote_path, local_path,
-                device_id=device_id,
-                transfer_id=transfer_id,
-            )
-        finally:
-            if transfer_id:
-                self._transfer_progress.pop(transfer_id, None)
+            for attempt in range(1, self.MAX_ATTEMPTS + 1):
+                if self._is_cancelled(transfer_id):
+                    raise ADBError("Transfer cancelled")
+                self._set_attempt(transfer_id, attempt)
+                if attempt > 1:
+                    logger.warning("PULL retry %d/%d for %s: %s", attempt, self.MAX_ATTEMPTS, remote_path, last_err)
+                    await asyncio.sleep(self.RETRY_DELAY)
+                    await self._wait_for_device(device_id)
+                    if self._is_cancelled(transfer_id):
+                        raise ADBError("Transfer cancelled")
 
-        if code != 0:
-            # Check if killed by cancel
-            if code < 0 or 'killed' in (stderr or '').lower():
-                raise ADBError("Transfer cancelled")
-            raise ADBError(f"Failed to pull file: {stderr or stdout}")
-        
-        return True
-    
+                if attempt == 1 or is_dir or not remote_size:
+                    stdout, stderr, code = await self._run_cancellable(
+                        "pull", "-Z", remote_path, local_path,
+                        device_id=device_id, transfer_id=transfer_id,
+                    )
+                    if self._is_cancelled(transfer_id):
+                        raise ADBError("Transfer cancelled")
+                    if code != 0:
+                        last_err = (stderr or stdout).strip() or f"adb exited with code {code}"
+                        continue
+                    if not is_dir and remote_size is not None:
+                        got = os.path.getsize(local_path) if os.path.exists(local_path) else -1
+                        if got != remote_size:
+                            last_err = f"size check failed: got {got} of {remote_size} bytes"
+                            continue
+                    return True
+
+                ok, err = await asyncio.to_thread(
+                    self._stream_pull_sync, device_id, remote_path, part_path, remote_size, transfer_id,
+                )
+                if self._is_cancelled(transfer_id):
+                    raise ADBError("Transfer cancelled")
+                if ok:
+                    os.replace(part_path, local_path)
+                    logger.info("PULL resumed and verified: %s", local_path)
+                    return True
+                last_err = err
+
+            raise ADBError(
+                f"Failed to pull after {self.MAX_ATTEMPTS} attempts: {last_err}{self._explain_error(last_err)}"
+            )
+        except ADBError as e:
+            if not is_dir and os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            raise
+        finally:
+            await self._release_awake(device_id)
+            if transfer_id and show_progress:
+                self._transfer_progress.pop(transfer_id, None)
+                with self._transfers_lock:
+                    self._cancelled_transfers.discard(transfer_id)
+
     async def push_file(
-        self, 
-        device_id: str, 
-        local_path: str, 
+        self,
+        device_id: str,
+        local_path: str,
         remote_path: str,
         transfer_id: Optional[str] = None,
+        sync: bool = False,
     ) -> bool:
         """
-        Upload a file to the device.
-        
+        Upload a file or folder to the device, with retry/resume and size check.
+
         Args:
-            device_id: Target device ID
-            local_path: Local file path
-            remote_path: Destination path on device
-            transfer_id: Optional ID for cancellation
-            
-        Returns:
-            True if successful
+            remote_path: For a file, the full destination file path; for a
+                folder, the remote directory it is copied into.
+            sync: Only copy files whose timestamp differs from the device copy
+                (`adb push --sync`).
         """
         if not os.path.exists(local_path):
             raise ADBError(f"Local file not found: {local_path}")
 
-        # Start file-size progress monitor for pushes
+        is_dir = os.path.isdir(local_path)
+        local_size = self._get_local_total_size(local_path)
+        remote_dir = remote_path if is_dir else (os.path.dirname(remote_path.rstrip("/")) or "/")
+        if not sync:  # with --sync most of a folder may already be there
+            await asyncio.to_thread(self._check_push_target, device_id, remote_dir, local_size)
+
+        part_remote = remote_path + self.PART_SUFFIX
+        logger.debug("PUSH [%s]: local_size=%s, is_dir=%s, dest=%s, sync=%s",
+                     transfer_id, local_size, is_dir, remote_path, sync)
+
         if transfer_id:
             self._transfer_progress[transfer_id] = {
                 "progress": 0, "bytes_transferred": 0, "speed_bps": 0, "total_size": 0,
                 "current_file": os.path.basename(os.path.normpath(local_path)),
             }
-            local_size = self._get_local_total_size(local_path)
-            is_dir = os.path.isdir(local_path)
-            logger.debug("PUSH [%s]: local_size=%s, is_dir=%s, dest=%s", transfer_id, local_size, is_dir, remote_path)
             if local_size > 0:
                 if is_dir:
                     # adb push creates remote_path/basename(local_path)/
-                    # Monitor that specific subfolder, NOT the whole parent dir
                     monitor_path = f"{remote_path.rstrip('/')}/{os.path.basename(local_path)}"
                     logger.debug("PUSH [%s]: monitoring remote subfolder %s", transfer_id, monitor_path)
                     size_fn = lambda _mp=monitor_path: self._get_remote_dir_progress_sync(device_id, _mp)
                 else:
-                    # For single files: monitor destination file size via stat
-                    size_fn = lambda: self._get_remote_file_size_sync(device_id, remote_path)
-                self._start_progress_monitor(transfer_id, local_size, size_fn, interval=1.0)
+                    esc_part = self._shell_escape(part_remote)
+                    esc_final = self._shell_escape(remote_path)
 
+                    def size_fn():
+                        # Prefer the .part file (streamed retry) when it exists.
+                        try:
+                            r = subprocess.run(
+                                [self.adb_path, "-s", device_id, "shell",
+                                 f"stat -c %s '{esc_part}' 2>/dev/null || stat -c %s '{esc_final}'"],
+                                capture_output=True, timeout=5,
+                            )
+                            s = r.stdout.decode().strip()
+                            return int(s) if s.isdigit() else None
+                        except Exception:
+                            return None
+                # 2s: each poll is an `adb shell` round trip over the same link.
+                self._start_progress_monitor(transfer_id, local_size, size_fn, interval=2.0)
+
+        await self._acquire_awake(device_id)
+        last_err = ""
         try:
-            stdout, stderr, code = await self._run_cancellable(
-                "push", local_path, remote_path,
-                device_id=device_id,
-                transfer_id=transfer_id,
+            for attempt in range(1, self.MAX_ATTEMPTS + 1):
+                if self._is_cancelled(transfer_id):
+                    raise ADBError("Transfer cancelled")
+                self._set_attempt(transfer_id, attempt)
+                if attempt > 1:
+                    logger.warning("PUSH retry %d/%d for %s: %s", attempt, self.MAX_ATTEMPTS, local_path, last_err)
+                    await asyncio.sleep(self.RETRY_DELAY)
+                    await self._wait_for_device(device_id)
+                    if self._is_cancelled(transfer_id):
+                        raise ADBError("Transfer cancelled")
+
+                if attempt == 1 or is_dir:
+                    # On a folder retry, --sync skips files that already made it.
+                    args = ["push", "-Z"]
+                    if sync or (is_dir and attempt > 1):
+                        args.append("--sync")
+                    stdout, stderr, code = await self._run_cancellable(
+                        *args, local_path, remote_path,
+                        device_id=device_id, transfer_id=transfer_id,
+                    )
+                    if self._is_cancelled(transfer_id):
+                        raise ADBError("Transfer cancelled")
+                    if code != 0:
+                        last_err = (stderr or stdout).strip() or f"adb exited with code {code}"
+                        continue
+                    if not is_dir:
+                        got = await asyncio.to_thread(self._get_remote_file_size_sync, device_id, remote_path)
+                        if got != local_size:
+                            last_err = f"size check failed: device has {got} of {local_size} bytes"
+                            continue
+                    return True
+
+                ok, err = await asyncio.to_thread(
+                    self._stream_push_sync, device_id, local_path, part_remote, local_size, transfer_id,
+                )
+                if self._is_cancelled(transfer_id):
+                    raise ADBError("Transfer cancelled")
+                if ok:
+                    esc_part = self._shell_escape(part_remote)
+                    esc_final = self._shell_escape(remote_path)
+                    _, stderr, code = await self._run_command(
+                        "shell", f"mv -f '{esc_part}' '{esc_final}'", device_id=device_id,
+                    )
+                    got = await asyncio.to_thread(self._get_remote_file_size_sync, device_id, remote_path)
+                    if code == 0 and got == local_size:
+                        logger.info("PUSH resumed and verified: %s", remote_path)
+                        return True
+                    last_err = stderr.strip() or f"size check failed after resume: {got} of {local_size} bytes"
+                    continue
+                last_err = err
+
+            raise ADBError(
+                f"Failed to push after {self.MAX_ATTEMPTS} attempts: {last_err}{self._explain_error(last_err)}"
             )
+        except ADBError as e:
+            if not is_dir:  # partial uploads are never resumed across requests
+                try:
+                    await self._run_command(
+                        "shell", f"rm -f '{self._shell_escape(part_remote)}'", device_id=device_id, timeout=10,
+                    )
+                except ADBError:
+                    pass
+            raise
         finally:
+            await self._release_awake(device_id)
             if transfer_id:
                 self._transfer_progress.pop(transfer_id, None)
+                with self._transfers_lock:
+                    self._cancelled_transfers.discard(transfer_id)
 
-        if code != 0:
-            if code < 0 or 'killed' in (stderr or '').lower():
-                raise ADBError("Transfer cancelled")
-            raise ADBError(f"Failed to push file: {stderr or stdout}")
-        
-        return True
-    
     async def delete(
         self, 
         device_id: str, 
@@ -978,6 +1460,7 @@ class ADBWrapper:
                 "files_completed": 0, "files_total": total,
             }
 
+        await self._acquire_awake(device_id)
         try:
             for remote_path in remote_paths:
                 # Check for cancellation
@@ -998,21 +1481,20 @@ class ADBWrapper:
                         local_dest = os.path.join(local_dir, f"{base} ({counter}){ext}")
                         counter += 1
                 try:
-                    stdout, stderr, code = await self._run_cancellable(
-                        "pull", remote_path, local_dest,
-                        device_id=device_id,
-                        transfer_id=transfer_id,
+                    # Same retry/resume/verify path as single pulls; progress
+                    # stays count-based, so the per-file monitor is off.
+                    await self.pull_file(
+                        device_id, remote_path, local_dest,
+                        transfer_id=transfer_id, show_progress=False,
                     )
-                    if code != 0:
-                        if code < 0 or "killed" in (stderr or "").lower():
-                            raise ADBError("Transfer cancelled")
-                        logger.warning("Failed to pull %s: %s", remote_path, stderr)
-                        failed += 1
-                    else:
-                        completed += 1
-                except ADBError:
-                    raise
-                except Exception:
+                    completed += 1
+                except ADBError as e:
+                    if self._is_cancelled(transfer_id) or "cancelled" in e.message.lower():
+                        raise ADBError("Transfer cancelled")
+                    logger.warning("Failed to pull %s: %s", remote_path, e.message)
+                    failed += 1
+                except Exception as e:
+                    logger.warning("Failed to pull %s: %s", remote_path, e)
                     failed += 1
 
                 if transfer_id:
@@ -1028,6 +1510,7 @@ class ADBWrapper:
                     }
 
         finally:
+            await self._release_awake(device_id)
             if transfer_id:
                 self._transfer_progress.pop(transfer_id, None)
                 with self._transfers_lock:

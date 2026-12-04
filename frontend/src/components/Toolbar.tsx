@@ -9,7 +9,8 @@ import {
   Download,
   Trash2,
   File,
-  Folder
+  Folder,
+  FolderSync,
 } from 'lucide-react';
 import styles from './Toolbar.module.css';
 
@@ -24,7 +25,7 @@ interface ToolbarProps {
   onRefresh: () => void;
   onNewFolder: () => void;
   onUpload: () => void;
-  onUploadFolder: () => void;
+  onUploadFolder: (skipUnchanged?: boolean) => void;
   onDownload: () => void;
   onDelete: () => void;
   onPathChange: (path: string) => void;
@@ -123,6 +124,13 @@ export function Toolbar({
               <button onClick={() => { onUploadFolder(); setShowUploadMenu(false); }}>
                 <Folder size={16} />
                 Folder
+              </button>
+              <button
+                onClick={() => { onUploadFolder(true); setShowUploadMenu(false); }}
+                title="Only copy files that are new or changed since the last upload (adb push --sync)"
+              >
+                <FolderSync size={16} />
+                Folder (skip unchanged)
               </button>
             </div>
           )}

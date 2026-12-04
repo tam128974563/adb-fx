@@ -33,6 +33,9 @@ export interface TransferItem {
   currentFile?: string; // file being copied right now (inside a folder or bulk transfer)
   bytesTransferred?: number;
   totalSize?: number;
+  /** Current attempt (shown when a failed transfer is being retried) */
+  attempt?: number;
+  maxAttempts?: number;
   error?: string;
   onCancel?: () => void;
 }
@@ -148,6 +151,11 @@ export function TransferQueue({ transfers, speedHistory = [], onDismiss, onClear
                           : `${formatBytes(t.bytesTransferred ?? 0)} of ${formatBytes(t.totalSize ?? 0)}`}
                       </span>
                     ) : null}
+                    {t.attempt != null && t.attempt > 1 && (
+                      <span className={styles.retrying}>
+                        Connection problem — retrying (attempt {t.attempt} of {t.maxAttempts ?? t.attempt}), resuming where it stopped
+                      </span>
+                    )}
                   </>
                 )}
                 {t.status === 'failed' && t.error && (
