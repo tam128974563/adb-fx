@@ -168,6 +168,8 @@ function App() {
                     currentFile: info.currentFile ?? t.currentFile,
                     bytesTransferred: info.bytesTransferred,
                     totalSize: info.totalSize,
+                    attempt: info.attempt,
+                    maxAttempts: info.maxAttempts,
                   }
                 : t
             )
@@ -226,10 +228,12 @@ function App() {
     }
   }, [selectedDevice, currentPath, cancelTransfer, startProgressPoll, updateTransfer, enqueueTransfer, refresh]);
 
-  const handleUploadFolder = useCallback(async () => {
+  const handleUploadFolder = useCallback(async (skipUnchanged = false) => {
     if (!selectedDevice) return;
     const deviceId = selectedDevice.id;
-    const folder = await localApi.pickFolder('', 'Select Folder to Upload');
+    const folder = await localApi.pickFolder(
+      '', skipUnchanged ? 'Select Folder to Upload (skip unchanged files)' : 'Select Folder to Upload',
+    );
     if (!folder) return;
 
     const remoteDest = currentPath;
@@ -251,7 +255,7 @@ function App() {
     enqueueTransfer(item, async (iid, tid) => {
       const stopPolling = startProgressPoll(deviceId, tid, iid);
       try {
-        await fileApi.pushLocal(deviceId, folder, remoteDest, tid);
+        await fileApi.pushLocal(deviceId, folder, remoteDest, tid, skipUnchanged);
         stopPolling();
         setSpeedHistory((prev) => [...prev, { time: Date.now(), speed: 0 }]);
         updateTransfer(iid, { status: 'completed', progress: 100, speedBps: 0, onCancel: undefined });

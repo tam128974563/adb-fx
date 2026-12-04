@@ -10,12 +10,32 @@ import {
   Loader,
 } from 'lucide-react';
 import { deviceApi } from '../services/api';
+import { describeUsbSpeed } from '../utils/usbSpeed';
 import styles from './DeviceSelector.module.css';
 
 /** Returns true if the device ID looks like a wireless connection (IP:port or mDNS TLS) */
 function isWirelessDevice(device: Device): boolean {
   return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$/.test(device.id)
     || device.id.includes('_adb-tls-connect');
+}
+
+function ConnectionBadge({ device }: { device: Device }) {
+  if (device.state !== 'device') return null;
+  if (device.connection === 'wifi' || isWirelessDevice(device)) {
+    return <span className={styles.linkBadge} title="Connected over Wi-Fi">Wi-Fi</span>;
+  }
+  const info = describeUsbSpeed(device.usb_speed ?? null, device.usb_max_speed ?? null);
+  if (!info) return null;
+  const slow = !!info.maxLabel;
+  const title = slow
+    ? `Connected at ${info.label} (${info.rate}). This phone supports ${info.maxLabel} (${info.maxRate}) — `
+      + 'use a USB 3 data cable in a USB 3 port (no hub) for faster transfers.'
+    : `Connected at ${info.label} (${info.rate}), the fastest this phone supports.`;
+  return (
+    <span className={`${styles.linkBadge} ${slow ? styles.linkBadgeSlow : ''}`} title={title}>
+      {slow ? `${info.label} (max ${info.maxRate})` : `${info.label} · ${info.rate}`}
+    </span>
+  );
 }
 
 interface DeviceSelectorProps {
@@ -118,6 +138,7 @@ export function DeviceSelector({
                   {device.model || device.id}
                 </span>
                 <span className={styles.deviceId}>{device.id}</span>
+                <ConnectionBadge device={device} />
               </div>
               <div className={styles.deviceActions}>
                 <div className={styles.deviceState}>

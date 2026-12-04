@@ -134,9 +134,11 @@ export const fileApi = {
     localPath: string,
     remotePath: string,
     transferId?: string,
+    skipUnchanged = false,
   ): Promise<OperationResult> {
     const params = new URLSearchParams({ local_path: localPath, remote_path: remotePath });
     if (transferId) params.set('transfer_id', transferId);
+    if (skipUnchanged) params.set('sync', 'true');
     const response = await fetch(
       `${API_BASE}/devices/${encodeURIComponent(deviceId)}/files/push?${params}`,
       { method: 'POST' }
@@ -184,6 +186,8 @@ export const fileApi = {
     currentFile?: string;
     bytesTransferred?: number;
     totalSize?: number;
+    attempt?: number;
+    maxAttempts?: number;
   } | null> {
     const params = new URLSearchParams({ transfer_id: transferId });
     const response = await fetch(
@@ -199,6 +203,8 @@ export const fileApi = {
       currentFile: data.current_file ?? undefined,
       bytesTransferred: data.bytes_transferred ?? undefined,
       totalSize: data.total_size ?? undefined,
+      attempt: data.attempt ?? undefined,
+      maxAttempts: data.max_attempts ?? undefined,
     };
   },
 
