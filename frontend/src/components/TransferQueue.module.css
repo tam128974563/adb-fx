@@ -269,3 +269,37 @@
   font-size: 11px;
   color: var(--warning);
 }
+
+.resumed {
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.interrupted {
+  font-size: 11px;
+  color: var(--warning);
+}
+
+.itemActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.retryBtn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.retryBtn:hover {
+  background: rgba(61, 220, 132, 0.12);
+}

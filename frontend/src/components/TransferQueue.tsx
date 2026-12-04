@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronUp,
   Trash2,
+  RotateCcw,
   File as FileIcon,
 } from 'lucide-react';
 import styles from './TransferQueue.module.css';
@@ -36,8 +37,26 @@ export interface TransferItem {
   /** Current attempt (shown when a failed transfer is being retried) */
   attempt?: number;
   maxAttempts?: number;
+  /** Bytes that were already there from an earlier, interrupted attempt */
+  resumedFrom?: number;
+  /** Interrupted before this page loaded (partial file kept on disk/device) */
+  interrupted?: boolean;
+  /** Re-attached transfer whose backend stopped answering (may come back) */
+  lost?: boolean;
   error?: string;
   onCancel?: () => void;
+  /** Run the transfer again; single files continue from their partial file */
+  onRetry?: () => void;
+  /** Delete the partial file of an interrupted transfer */
+  onDiscard?: () => void;
+}
+
+/** Turn low-level fetch errors into something a person can act on */
+function friendlyError(error: string): string {
+  if (/failed to fetch|networkerror|load failed/i.test(error)) {
+    return "Lost connection to the app's backend (was it closed or restarted?). Click Retry — single files continue where they stopped.";
+  }
+  return error;
 }
 
 interface TransferQueueProps {
@@ -151,6 +170,11 @@ export function TransferQueue({ transfers, speedHistory = [], onDismiss, onClear
                           : `${formatBytes(t.bytesTransferred ?? 0)} of ${formatBytes(t.totalSize ?? 0)}`}
                       </span>
                     ) : null}
+                    {t.resumedFrom != null && t.resumedFrom > 0 && (
+                      <span className={styles.resumed}>
+                        Resumed from {formatBytes(t.resumedFrom)}
+                      </span>
+                    )}
                     {t.attempt != null && t.attempt > 1 && (
                       <span className={styles.retrying}>
                         Connection problem — retrying (attempt {t.attempt} of {t.maxAttempts ?? t.attempt}), resuming where it stopped
@@ -159,7 +183,7 @@ export function TransferQueue({ transfers, speedHistory = [], onDismiss, onClear
                   </>
                 )}
                 {t.status === 'failed' && t.error && (
-                  <span className={styles.error}>{t.error}</span>
+                  <span className={t.interrupted ? styles.interrupted : styles.error}>{friendlyError(t.error)}</span>
                 )}
                 {t.status === 'cancelled' && (
                   <span className={styles.cancelled}>Cancelled</span>
@@ -189,13 +213,34 @@ export function TransferQueue({ transfers, speedHistory = [], onDismiss, onClear
                   <StopCircle size={16} />
                 </button>
               ) : t.status !== 'active' && t.status !== 'queued' ? (
-                <button
-                  className={styles.dismissBtn}
-                  onClick={() => onDismiss(t.id)}
-                  title="Dismiss"
-                >
-                  <X size={14} />
-                </button>
+                <span className={styles.itemActions}>
+                  {(t.status === 'failed' || t.status === 'cancelled') && t.onRetry && (
+                    <button
+                      className={styles.retryBtn}
+                      onClick={() => t.onRetry?.()}
+                      title={t.interrupted ? 'Resume from the partial file' : 'Try again'}
+                    >
+                      <RotateCcw size={13} />
+                      <span>{t.interrupted ? 'Resume' : 'Retry'}</span>
+                    </button>
+                  )}
+                  {t.onDiscard && (
+                    <button
+                      className={styles.dismissBtn}
+                      onClick={() => t.onDiscard?.()}
+                      title="Discard — delete the partial file"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                  <button
+                    className={styles.dismissBtn}
+                    onClick={() => onDismiss(t.id)}
+                    title={t.interrupted ? 'Hide (it will show again after a refresh)' : 'Dismiss'}
+                  >
+                    <X size={14} />
+                  </button>
+                </span>
               ) : null}
             </div>
           ))}

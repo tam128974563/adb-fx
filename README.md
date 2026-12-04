@@ -91,7 +91,23 @@ Measured on a USB 2.0 link (300 MB file): `adb pull` ≈ 40 MB/s and `adb push` 
 3. **Attempt 3** — same as 2, continuing from the part file. After success the part file is renamed into place.
 4. **Verification** — every single-file transfer is checked by comparing the final size with the source.
 
-The transfer queue shows "retrying (attempt N of 3)" while this happens. Cancelling (or final failure) removes the `.adbfx-part` files; parts are never resumed across separate requests, to avoid splicing onto a stale file.
+The transfer queue shows "retrying (attempt N of 3)" while this happens.
+
+### Resume After a Restart
+
+Single-file transfers always write to `<name>.adbfx-part` (on the PC for downloads, on the phone for uploads) and are renamed into place only after the size check. Alongside, a small **resume ticket** is saved in `%LOCALAPPDATA%\adb-fx\resume\` with the source's size and modification time.
+
+If a transfer is cut off — all retries failed, the backend was closed or crashed, or the PC restarted — the part file and ticket are kept. The next time the same file is transferred to the same place, the backend checks the ticket: if the source is unchanged it **continues from the part file**; if the source changed it deletes the part and starts fresh, so data is never spliced onto a different file. Before appending, it waits until the part file has stopped growing, in case an orphaned `adb` process from the old backend is still writing it.
+
+Cancelling deletes the part file and ticket. Folder transfers are not resumable this way (folder pushes still skip already-copied files on retry via `--sync`).
+
+### Page Refresh
+
+The transfer queue lives in the browser tab, so the backend keeps a registry of the transfers it runs. `GET /api/devices/{id}/files/transfers` returns:
+- `transfers`: run by this backend since it started, with live progress for active ones
+- `interrupted`: resumable single-file transfers (from resume tickets), including ones from before a restart
+
+On load, the page re-attaches to running transfers (the progress bar and cancel button come back) and lists interrupted ones with **Resume** and **Discard** (deletes the partial file, `POST .../files/transfers/discard`). Failed and cancelled items also get a **Retry** button.
 
 **Pre-checks** (fail fast with a clear message): free space on the destination (local drive via `shutil.disk_usage`, device via `df -k`), and FAT/FAT32 local drives (detected with `GetVolumeInformationW`) receiving a file over 4 GB.
 

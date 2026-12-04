@@ -9,6 +9,8 @@ import type {
   DeviceStorageInfo,
   ConnectionInfo,
   LocalListResponse,
+  ServerTransfer,
+  InterruptedTransfer,
 } from '../types';
 
 const API_BASE = '/api';
@@ -188,6 +190,7 @@ export const fileApi = {
     totalSize?: number;
     attempt?: number;
     maxAttempts?: number;
+    resumedFrom?: number;
   } | null> {
     const params = new URLSearchParams({ transfer_id: transferId });
     const response = await fetch(
@@ -205,7 +208,34 @@ export const fileApi = {
       totalSize: data.total_size ?? undefined,
       attempt: data.attempt ?? undefined,
       maxAttempts: data.max_attempts ?? undefined,
+      resumedFrom: data.resumed_from ?? undefined,
     };
+  },
+
+  /**
+   * Transfers the backend knows about (running/recent, plus interrupted ones
+   * that can resume) — lets a refreshed page show them again.
+   */
+  async listTransfers(deviceId: string): Promise<{
+    transfers: ServerTransfer[];
+    interrupted: InterruptedTransfer[];
+  }> {
+    const response = await fetch(
+      `${API_BASE}/devices/${encodeURIComponent(deviceId)}/files/transfers`
+    );
+    return handleResponse(response);
+  },
+
+  /**
+   * Forget an interrupted transfer and delete its partial file
+   */
+  async discardInterrupted(deviceId: string, ticket: string): Promise<void> {
+    const params = new URLSearchParams({ ticket });
+    const response = await fetch(
+      `${API_BASE}/devices/${encodeURIComponent(deviceId)}/files/transfers/discard?${params}`,
+      { method: 'POST' }
+    );
+    await handleResponse(response);
   },
 
   /**
